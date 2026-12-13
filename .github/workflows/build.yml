@@ -1,0 +1,62 @@
+name: build-apk
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      REPO: https://dl.google.com/android/repository
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack source.zip (if present)
+        run: if [ -f source.zip ]; then unzip -oq source.zip; fi
+      - name: Install JDK 8
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openjdk-8-jdk unzip zip lib32z1 lib32stdc++6
+          echo "JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64" >> "$GITHUB_ENV"
+          echo "/usr/lib/jvm/java-8-openjdk-amd64/bin" >> "$GITHUB_PATH"
+      - name: Download NDK r10e and SDK
+        run: |
+          set -e
+          fetch() { # zip-name destination
+            curl -fsSL --retry 3 -o /tmp/p.zip "$REPO/$1"
+            rm -rf /tmp/x; unzip -q /tmp/p.zip -d /tmp/x
+            mkdir -p "$(dirname "$2")"; mv /tmp/x/* "$2"
+          }
+          fetch android-ndk-r10e-linux-x86_64.zip $HOME/ndk
+          fetch tools_r25.2.5-linux.zip $HOME/sdk/tools
+          fetch build-tools_r23.0.3-linux.zip $HOME/sdk/build-tools/23.0.3
+          fetch android-2.3.3_r02-linux.zip $HOME/sdk/platforms/android-10
+      - name: ndk-build
+        run: $HOME/ndk/ndk-build -j$(nproc) NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+      - name: Package, sign, align
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          set -e
+          BT=$HOME/sdk/build-tools/23.0.3
+          JAR=$HOME/sdk/platforms/android-10/android.jar
+          mkdir -p build/classes build/apk/lib/armeabi-v7a
+          javac -encoding UTF-8 -source 1.6 -target 1.6 -bootclasspath $JAR -d build/classes $(find src -name '*.java')
+          $BT/dx --dex --output=build/apk/classes.dex build/classes
+          cp libs/armeabi-v7a/libndscore.so build/apk/lib/armeabi-v7a/
+          $BT/aapt package -f -M AndroidManifest.xml -I $JAR -F build/unsigned.apk
+          (cd build/apk && zip -qr ../unsigned.apk classes.dex lib)
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > build/key.jks
+            PASS="$KEYSTORE_PASS"
+          else
+            PASS=android
+            keytool -genkeypair -keystore build/key.jks -storepass $PASS -keypass $PASS -alias key \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=LightNDS Debug"
+          fi
+          jarsigner -sigalg SHA1withRSA -digestalg SHA1 -keystore build/key.jks \
+            -storepass "$PASS" -keypass "$PASS" -signedjar build/signed.apk build/unsigned.apk key
+          $BT/zipalign -f 4 build/signed.apk build/LightNDS.apk
+          jarsigner -verify build/LightNDS.apk
+          $BT/zipalign -c 4 build/LightNDS.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LightNDS-apk
+          path: build/LightNDS.apk
